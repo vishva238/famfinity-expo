@@ -1,0 +1,131 @@
+name: Build FamFinity apps
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # Works whether the Expo app is the repo root or lives in famfinity-expo/
+      - name: Locate app directory
+        run: |
+          if [ -f package.json ]; then
+            echo "APP_DIR=." >> "$GITHUB_ENV"
+          elif [ -f famfinity-expo/package.json ]; then
+            echo "APP_DIR=famfinity-expo" >> "$GITHUB_ENV"
+          else
+            echo "Could not find package.json" && exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci
+
+      - name: Generate native Android project
+        working-directory: ${{ env.APP_DIR }}
+        run: npx expo prebuild --platform android --no-install
+
+      # Needed if you later enable native Google Sign-In: register this SHA-1
+      # in Firebase console → Project settings → Android app.
+      - name: Print signing certificate SHA-1
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          keytool -list -v -keystore android/app/debug.keystore \
+            -alias androiddebugkey -storepass android -keypass android \
+            | grep -E 'SHA1|SHA-1' || true
+
+      - name: Build release APK
+        working-directory: ${{ env.APP_DIR }}/android
+        run: ./gradlew :app:assembleRelease --no-daemon
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FamFinity-android-apk
+          path: ${{ env.APP_DIR }}/android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 30
+
+  ios:
+    name: iOS app (unsigned IPA)
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Locate app directory
+        run: |
+          if [ -f package.json ]; then
+            echo "APP_DIR=." >> "$GITHUB_ENV"
+          elif [ -f famfinity-expo/package.json ]; then
+            echo "APP_DIR=famfinity-expo" >> "$GITHUB_ENV"
+          else
+            echo "Could not find package.json" && exit 1
+          fi
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ env.APP_DIR }}/package-lock.json
+
+      - name: Install dependencies
+        working-directory: ${{ env.APP_DIR }}
+        run: npm ci
+
+      - name: Generate native iOS project
+        working-directory: ${{ env.APP_DIR }}
+        run: npx expo prebuild --platform ios --no-install
+
+      - name: Install CocoaPods
+        working-directory: ${{ env.APP_DIR }}
+        run: npx pod-install
+
+      - name: Build (unsigned)
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          WORKSPACE=$(ls ios/*.xcworkspace | head -1)
+          SCHEME=$(basename "$WORKSPACE" .xcworkspace)
+          echo "Building scheme $SCHEME from $WORKSPACE"
+          xcodebuild -workspace "$WORKSPACE" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath ios/build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        working-directory: ${{ env.APP_DIR }}
+        run: |
+          APP=$(ls -d ios/build/Build/Products/Release-iphoneos/*.app | head -1)
+          mkdir -p /tmp/payload/Payload
+          cp -R "$APP" /tmp/payload/Payload/
+          cd /tmp/payload
+          zip -qry FamFinity-unsigned.ipa Payload
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FamFinity-ios-unsigned-ipa
+          path: /tmp/payload/FamFinity-unsigned.ipa
+          retention-days: 30
